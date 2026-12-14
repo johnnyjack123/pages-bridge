@@ -2,6 +2,11 @@
 //!
 //! Pages' paragraph styles become Word styles, and paragraphs and runs carry only what differs
 //! from their style, so that choosing another style in the word processor changes the text.
+//! Bold, italic, underline and strikethrough are the exception: runs outside headings repeat
+//! them, because Markdown and HTML exports (WordCraft's among them) read emphasis only from runs
+//! and character styles. Pages stores a paragraph made bold as a changed paragraph style, so
+//! without the repetition its emphasis is lost there. Word and WordCraft still drop it when
+//! another style is applied, as they do with any formatting that covers a whole paragraph.
 //!
 //! Pages documents often paginate with blank lines, so page breaks only survive if lines are
 //! as tall as in Pages. Measured against Pages PDF exports, two differences need compensating:
@@ -344,7 +349,10 @@ impl Writer<'_> {
             let _ = write!(ppr, "<w:pStyle w:val=\"{id}\"/>");
         }
         ppr.push_str(&ppr_diff(&format, &style.para, &numbering, None));
-        ppr.push_str(&wrapped("rPr", &rpr_diff(&mark, &style.run)));
+        ppr.push_str(&wrapped("rPr", &rpr_diff(&mark, &style.run, false)));
+        // Exports mark headings themselves, and `# **Title**` would mark them twice.
+        let kind = p.style.and_then(|id| self.doc.para_styles.get(&id)).map(|s| s.kind);
+        let restate = !matches!(kind, Some(ParaKind::Title | ParaKind::Heading(_)));
         out.push_str("<w:p>");
         out.push_str(&wrapped("pPr", &ppr));
         let mut i = 0;
@@ -356,13 +364,13 @@ impl Writer<'_> {
                     let id = self.hyperlink(url);
                     let _ = write!(out, "<w:hyperlink r:id=\"{id}\" w:history=\"1\">");
                     for inline in &p.inlines[i..end] {
-                        self.run(inline, part, &style.run, out);
+                        self.run(inline, part, &style.run, restate, out);
                     }
                     out.push_str("</w:hyperlink>");
                 }
                 None => {
                     for inline in &p.inlines[i..end] {
-                        self.run(inline, part, &style.run, out);
+                        self.run(inline, part, &style.run, restate, out);
                     }
                 }
             }
@@ -380,9 +388,10 @@ impl Writer<'_> {
         id
     }
 
-    fn run(&mut self, inline: &Inline, part: Part, base: &RunFormat, out: &mut String) {
+    /// `restate`: write emphasis the run has even where `base` already gives it.
+    fn run(&mut self, inline: &Inline, part: Part, base: &RunFormat, restate: bool, out: &mut String) {
         let format = self.run_format(&inline.props);
-        let rpr = wrapped("rPr", &rpr_diff(&format, base));
+        let rpr = wrapped("rPr", &rpr_diff(&format, base, restate));
         let content = match &inline.kind {
             InlineKind::Text(t) => format!("<w:t xml:space=\"preserve\">{}</w:t>", text(t)),
             InlineKind::Tab => "<w:tab/>".into(),
@@ -614,7 +623,7 @@ impl Writer<'_> {
                 }
                 if let Some(Block::Paragraph(p)) = blocks.first() {
                     for inline in &p.inlines {
-                        self.run(inline, Part::Header, &base, &mut runs);
+                        self.run(inline, Part::Header, &base, true, &mut runs);
                     }
                 }
             }
@@ -793,7 +802,7 @@ fn style_xml(
         s.push_str("<w:qFormat/>");
     }
     s.push_str(&wrapped("pPr", &ppr_diff(&format.para, &base.para, "", outline)));
-    s.push_str(&wrapped("rPr", &rpr_diff(&format.run, &base.run)));
+    s.push_str(&wrapped("rPr", &rpr_diff(&format.run, &base.run, false)));
     s.push_str("</w:style>");
     s
 }
@@ -887,26 +896,28 @@ fn ppr_diff(p: &ParaFormat, base: &ParaFormat, numbering: &str, outline: Option<
     s
 }
 
-/// The `w:rPr` content that turns `base` into `r`, in the schema's element order.
-fn rpr_diff(r: &RunFormat, base: &RunFormat) -> String {
+/// The `w:rPr` content that turns `base` into `r`, in the schema's element order. With
+/// `restate`, bold, italic, underline and strikethrough that `r` has are written even when
+/// `base` has them too; see the module documentation.
+fn rpr_diff(r: &RunFormat, base: &RunFormat, restate: bool) -> String {
     let mut s = String::new();
     if r.family != base.family {
         let f = attr(&r.family);
         let _ = write!(s, "<w:rFonts w:ascii=\"{f}\" w:hAnsi=\"{f}\" w:cs=\"{f}\" w:eastAsia=\"{f}\"/>");
     }
-    let mut toggle = |names: &[&str], on: bool, was: bool| {
-        if on != was {
+    let mut toggle = |names: &[&str], on: bool, was: bool, emphasis: bool| {
+        if on != was || (on && emphasis && restate) {
             for name in names {
                 let _ = if on { write!(s, "<w:{name}/>") } else { write!(s, "<w:{name} w:val=\"0\"/>") };
             }
         }
     };
-    toggle(&["b", "bCs"], r.bold, base.bold);
-    toggle(&["i", "iCs"], r.italic, base.italic);
-    toggle(&["caps"], r.caps == Caps::All, base.caps == Caps::All);
-    toggle(&["smallCaps"], r.caps == Caps::Small, base.caps == Caps::Small);
-    toggle(&["strike"], r.strike == Strike::Single, base.strike == Strike::Single);
-    toggle(&["dstrike"], r.strike == Strike::Double, base.strike == Strike::Double);
+    toggle(&["b", "bCs"], r.bold, base.bold, true);
+    toggle(&["i", "iCs"], r.italic, base.italic, true);
+    toggle(&["caps"], r.caps == Caps::All, base.caps == Caps::All, false);
+    toggle(&["smallCaps"], r.caps == Caps::Small, base.caps == Caps::Small, false);
+    toggle(&["strike"], r.strike == Strike::Single, base.strike == Strike::Single, true);
+    toggle(&["dstrike"], r.strike == Strike::Double, base.strike == Strike::Double, true);
     if r.color != base.color {
         let _ = write!(s, "<w:color w:val=\"{}\"/>", hex(r.color));
     }
@@ -916,7 +927,7 @@ fn rpr_diff(r: &RunFormat, base: &RunFormat) -> String {
     if r.size != base.size {
         let _ = write!(s, "<w:sz w:val=\"{0}\"/><w:szCs w:val=\"{0}\"/>", r.size);
     }
-    if r.underline != base.underline {
+    if r.underline != base.underline || (restate && r.underline != Underline::None) {
         let val = match r.underline {
             Underline::Single => "single",
             Underline::Double => "double",
@@ -992,3 +1003,72 @@ const ROOT_RELS: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"y
     Target=\"word/document.xml\"/>\
     <Relationship Id=\"rId2\" Type=\"http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties\" \
     Target=\"docProps/core.xml\"/></Relationships>";
+
+#[cfg(test)]
+mod tests {
+    use std::io::Read as _;
+
+    use super::*;
+
+    fn paragraph(style: u64, runs: &[(&str, CharProps)]) -> Block {
+        let inlines = runs
+            .iter()
+            .map(|(t, props)| Inline { kind: InlineKind::Text((*t).to_owned()), props: props.clone(), link: None })
+            .collect();
+        Block::Paragraph(Paragraph { style: Some(style), inlines, ..Paragraph::default() })
+    }
+
+    /// Writes `doc` and returns its `word/document.xml`.
+    fn document_xml(doc: &Document) -> String {
+        let dir = std::env::temp_dir().join(format!("pages-bridge-docx-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("restate.docx");
+        write(doc, &path).unwrap();
+        let mut archive = zip::ZipArchive::new(std::fs::File::open(&path).unwrap()).unwrap();
+        let mut xml = String::new();
+        archive.by_name("word/document.xml").unwrap().read_to_string(&mut xml).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        xml
+    }
+
+    fn run_props<'a>(xml: &'a str, text: &str) -> &'a str {
+        let at = xml.find(&format!(">{text}</w:t>")).unwrap_or_else(|| panic!("{text} not found"));
+        &xml[xml[..at].rfind("<w:r>").unwrap()..at]
+    }
+
+    #[test]
+    fn emphasis_from_a_paragraph_style_is_repeated_on_its_runs() {
+        let bold = CharProps { bold: Some(true), ..CharProps::default() };
+        let italic = CharProps { italic: Some(true), underline: Some(Underline::Single), ..CharProps::default() };
+        let plain = CharProps { bold: Some(false), ..CharProps::default() };
+        let style = |name: Option<&str>, parent, kind, is_body, chars: &CharProps| ParaStyle {
+            name: name.map(str::to_owned),
+            parent,
+            kind,
+            is_body,
+            chars: chars.clone(),
+            ..ParaStyle::default()
+        };
+        let mut doc = Document::default();
+        doc.para_styles.insert(1, style(Some("Text"), None, ParaKind::Normal, true, &CharProps::default()));
+        doc.para_styles.insert(2, style(None, Some(1), ParaKind::Normal, false, &bold));
+        doc.para_styles.insert(3, style(None, Some(1), ParaKind::Normal, false, &italic));
+        doc.para_styles.insert(4, style(Some("Heading"), None, ParaKind::Heading(1), false, &bold));
+        doc.body = vec![
+            paragraph(2, &[("Bold style", bold.clone()), ("not bold", plain.clone())]),
+            paragraph(3, &[("Italic style", italic.clone())]),
+            paragraph(1, &[("Body", plain.clone()), ("direct", bold.clone())]),
+            paragraph(4, &[("Heading", bold.clone())]),
+        ];
+        let xml = document_xml(&doc);
+
+        assert!(run_props(&xml, "Bold style").contains("<w:b/><w:bCs/>"));
+        assert!(run_props(&xml, "not bold").contains("<w:b w:val=\"0\"/>"));
+        let italic = run_props(&xml, "Italic style");
+        assert!(italic.contains("<w:i/>") && italic.contains("<w:u w:val=\"single\"/>") && !italic.contains("<w:b"));
+        assert!(!run_props(&xml, "Body").contains("<w:b"));
+        assert!(run_props(&xml, "direct").contains("<w:b/>"));
+        // Exports mark the heading as one; bold on its runs would mark it again.
+        assert!(!run_props(&xml, "Heading").contains("<w:b"));
+    }
+}
